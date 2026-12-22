@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         XCPCIO 本地 VP 榜单
 // @namespace    https://board.xcpcio.com/
-// @version      1.2.0
+// @version      1.2.1
 // @description  在 XCPCIO 榜单中添加只保存在本机的 VP 队伍与逐次提交记录
 // @match        https://board.xcpcio.com/*
 // @run-at       document-idle
@@ -95,19 +95,19 @@
     let solved = 0, penalty = 0, wrongOnSolved = 0;
     for (const [problem, list] of grouped) {
       list.sort((a, b) => a.time - b.time || a.id.localeCompare(b.id));
-      let wrong = 0, attempts = 0, accepted = null;
+      let wrong = 0, attempts = 0, accepted = null, lastWrongTime = null;
       for (const s of list) {
         if (accepted !== null) break;
         attempts++;
         if (s.result === 'AC') accepted = s.time;
-        else if (s.penalty) wrong++;
+        else if (s.penalty) { wrong++; lastWrongTime = s.time; }
       }
       if (accepted !== null) {
         solved++;
         penalty += Math.floor(accepted / 60) + wrong * 20;
         wrongOnSolved += wrong;
       }
-      cells.set(problem, { accepted, attempts, wrong, list });
+      cells.set(problem, { accepted, attempts, wrong, lastWrongTime, list });
     }
     const dirt = solved ? `${Math.round(100 * wrongOnSolved / (solved + wrongOnSolved))}%` : '0%';
     return { solved, penalty, dirt, cells };
@@ -191,7 +191,8 @@
         } else if (c?.wrong) {
           td.classList.add('incorrect');
           const lines = elem('div', 'xcpcio-vp-problem');
-          lines.append(elem('div', '', '-'), elem('div', '', c.wrong));
+          lines.append(elem('div', '', '-'),
+            elem('div', '', `${c.wrong}/${Math.floor(c.lastWrongTime / 60)}`));
           td.append(lines);
         } else td.classList.add('unattempted');
         if (c) td.title = c.list.map(s => `${clock(s.time)} ${s.result}${s.penalty && s.result !== 'AC' ? '（计罚）' : ''}`).join('\n');
@@ -239,7 +240,7 @@
       rows: original.map(r => [r.solved, r.penalty, r.school, r.row.cells[2]?.textContent]),
       hardness: [...hardness],
       vp: entries.map(x => [x.team.id, x.team.name, x.team.school, x.result.solved,
-        x.result.penalty, [...x.result.cells].map(([p, c]) => [p, c.accepted, c.wrong])]) });
+        x.result.penalty, [...x.result.cells].map(([p, c]) => [p, c.accepted, c.wrong, c.lastWrongTime])]) });
     const expected = [];
     originalCursor = 0;
     for (const item of placed) {
@@ -279,7 +280,7 @@
       .grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}
       label{display:flex;flex-direction:column;gap:3px;font-size:12px;font-weight:600}
       input,select{min-width:0;width:100%;padding:6px;border:1px solid #b8c3d0;border-radius:5px;background:white;color:#17212e}
-      button{padding:6px 9px;border:1px solid #b8c3d0;border-radius:6px;background:#f5f8fa;color:#17212e;cursor:pointer}
+      button{padding:6px 9px;border:1px solid #b8c3d0;border-radius:6px;background:#f5f8fa;color:#17212e}
       button.primary{background:#1565c0;color:white;border-color:#1565c0}
       button.danger{color:#a11}button:disabled{opacity:.5;cursor:default}
       .help{font-size:12px;color:#536271;margin:8px 0}#message{color:#a11;min-height:18px;font-size:12px}
