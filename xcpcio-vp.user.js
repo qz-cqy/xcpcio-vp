@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         XCPCIO 本地 VP 榜单
 // @namespace    https://board.xcpcio.com/
-// @version      1.1.1
+// @version      1.2.0
 // @description  在 XCPCIO 榜单中添加只保存在本机的 VP 队伍与逐次提交记录
 // @match        https://board.xcpcio.com/*
 // @run-at       document-idle
@@ -14,7 +14,7 @@
  
   const PREFIX = 'xcpcio-vp:v1:';
   const RESULTS = ['AC', 'WA', 'TLE', 'RE', 'MLE', 'OLE', 'PE', 'CE', 'Pending', 'Other'];
-  const DEFAULT_PENALTY = new Set(['WA', 'TLE', 'RE', 'MLE', 'OLE', 'PE', 'Other']);
+  const DEFAULT_PENALTY = new Set(['WA', 'TLE', 'RE', 'MLE', 'OLE', 'Other']);
   const uid = () => (globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`);
   const path = () => location.pathname.replace(/\/+$/, '') || '/';
   const key = () => PREFIX + path();
@@ -92,7 +92,7 @@
       grouped.get(s.problem).push(s);
     }
     const cells = new Map();
-    let solved = 0, penalty = 0;
+    let solved = 0, penalty = 0, wrongOnSolved = 0;
     for (const [problem, list] of grouped) {
       list.sort((a, b) => a.time - b.time || a.id.localeCompare(b.id));
       let wrong = 0, attempts = 0, accepted = null;
@@ -105,10 +105,12 @@
       if (accepted !== null) {
         solved++;
         penalty += Math.floor(accepted / 60) + wrong * 20;
+        wrongOnSolved += wrong;
       }
       cells.set(problem, { accepted, attempts, wrong, list });
     }
-    return { solved, penalty, cells };
+    const dirt = solved ? `${Math.round(100 * wrongOnSolved / (solved + wrongOnSolved))}%` : '0%';
+    return { solved, penalty, dirt, cells };
   }
   function better(a, b) {
     return a.solved > b.solved || (a.solved === b.solved && a.penalty < b.penalty);
@@ -123,7 +125,37 @@
     return cell?.querySelector('[line-clamp-2]')?.textContent.trim() ||
       cell?.innerText.trim().split('\n').at(-1)?.trim() || '';
   }
-  function createRow(team, result, headers, place, schoolPlace, sample) {
+  function problemHardness(table, headers, teamCount) {
+    const problemHeaders = headers.filter(th => th.classList.contains('problem-column'));
+    const footer = all('tbody > tr', table).find(tr =>
+      [...tr.cells].some(td => td.textContent.trim() === 'SE') &&
+      tr.cells.length >= problemHeaders.length + 2);
+    const footerStart = footer ? [...footer.cells].findIndex(td => td.textContent.trim() === 'SE') + 1 : 0;
+    const values = new Map();
+    problemHeaders.forEach((th, i) => {
+      const problem = th.firstElementChild?.firstElementChild?.textContent?.trim();
+      const accepted = Number(th.firstElementChild?.children[1]?.textContent?.trim());
+      const displayed = footer ? Number(footer.cells[footerStart + i]?.textContent.trim()) : NaN;
+      const exact = teamCount > 0 && Number.isFinite(accepted) ? 1 - accepted / teamCount : NaN;
+      // 页面筛选可能只显示部分队伍；这时采用榜单页脚给出的单题难度。
+      const hardness = Number.isFinite(exact) && (!Number.isFinite(displayed) ||
+        Math.abs(exact - displayed) < 0.011) ? exact : displayed;
+      if (problem && Number.isFinite(hardness)) values.set(problem, hardness);
+    });
+    return values;
+  }
+  function teamSE(result, hardness) {
+    if (!result.solved) return '0.00';
+    let sum = 0;
+    for (const [problem, cell] of result.cells) {
+      if (cell.accepted === null) continue;
+      const value = hardness.get(problem);
+      if (!Number.isFinite(value)) return '—';
+      sum += value;
+    }
+    return (sum / result.solved).toFixed(2);
+  }
+  function createRow(team, result, headers, place, schoolPlace, sample, se) {
     const tr = elem('tr', 'xcpcio-vp-row h-10');
     tr.dataset.localVp = team.id;
     tr.title = '本地 VP 模拟成绩；不属于网站官方数据';
@@ -153,13 +185,19 @@
         const c = result.cells.get(p);
         if (c?.accepted !== null && c?.accepted !== undefined) {
           td.classList.add('correct');
-          td.textContent = `+ ${c.wrong + 1}/${Math.floor(c.accepted / 60)}`;
+          const lines = elem('div', 'xcpcio-vp-problem');
+          lines.append(elem('div', '', '+'), elem('div', '', `${c.wrong + 1}/${Math.floor(c.accepted / 60)}`));
+          td.append(lines);
         } else if (c?.wrong) {
           td.classList.add('incorrect');
-          td.textContent = `- ${c.wrong}`;
+          const lines = elem('div', 'xcpcio-vp-problem');
+          lines.append(elem('div', '', '-'), elem('div', '', c.wrong));
+          td.append(lines);
         } else td.classList.add('unattempted');
         if (c) td.title = c.list.map(s => `${clock(s.time)} ${s.result}${s.penalty && s.result !== 'AC' ? '（计罚）' : ''}`).join('\n');
-      } else td.textContent = '—';
+      } else if (th.classList.contains('dirt-column')) td.textContent = result.dirt;
+      else if (th.classList.contains('se-column')) td.textContent = se;
+      else td.textContent = '—';
       tr.append(td);
     }
     return tr;
@@ -175,6 +213,7 @@
     const limit = Math.min(contestLength(), visibleTime());
     const original = rows.map(row => ({ row, school: schoolOf(row),
       solved: Number(row.cells[3].textContent.trim()), penalty: Number(row.cells[4].textContent.trim()) }));
+    const hardness = problemHardness(table, headers, rows.length);
     // 先建立完整顺序，再比较 DOM；时间回放或网站重绘后也能恢复。
     const entries = teams.map(team => ({ team, result: score(team, limit) }))
       .filter(x => x.team.submissions.every(s => ps.includes(s.problem)) || x.team.submissions.length === 0)
@@ -198,6 +237,7 @@
     const old = all('tr[data-local-vp]', tbody);
     const fingerprint = JSON.stringify({ path: path(), limit, headers: ps,
       rows: original.map(r => [r.solved, r.penalty, r.school, r.row.cells[2]?.textContent]),
+      hardness: [...hardness],
       vp: entries.map(x => [x.team.id, x.team.name, x.team.school, x.result.solved,
         x.result.penalty, [...x.result.cells].map(([p, c]) => [p, c.accepted, c.wrong])]) });
     const expected = [];
@@ -216,7 +256,7 @@
     const tail = rows.at(-1)?.nextSibling || tbody.firstChild;
     for (const { entry, next, place, schoolPlace } of desired.values()) {
       tbody.insertBefore(createRow(entry.team, entry.result, headers, place, schoolPlace,
-        next || rows.at(-1)), next || tail);
+        next || rows.at(-1), teamSE(entry.result, hardness)), next || tail);
     }
     tbody.dataset.vpFingerprint = fingerprint;
   }
@@ -262,7 +302,7 @@
         <label>比赛时间<input id="time" placeholder="HH:MM:SS 或整数分钟"></label>
         <label>评测结果<select id="result"></select></label>
         <label id="penalty-label"><input id="penalty" type="checkbox">该次未通过提交计罚</label></div>
-      <p class="help">同题首次 AC 后的提交不影响成绩；AC 之前计罚的提交每次加 20 分钟。CE、Pending 默认不计罚。</p>
+      <p class="help">同题首次 AC 后的提交不影响成绩；AC 之前计罚的提交每次加 20 分钟。CE、PE、Pending 默认不计罚。</p>
       <div class="actions"><button id="save-submission" class="primary" type="button">添加提交</button>
         <button id="cancel-edit" type="button" hidden>取消编辑</button></div>
       <div id="message" role="status"></div><ul id="submissions"></ul>
@@ -404,6 +444,8 @@
       border-top:2px solid #3283d0!important;border-bottom:2px solid #3283d0!important;text-align:center}
     table.standings tr.xcpcio-vp-row td.correct{background:#c8ecd9!important}
     table.standings tr.xcpcio-vp-row td.incorrect{background:#ffdddd!important}
+    table.standings .xcpcio-vp-problem{display:flex;flex-direction:column;align-items:center;
+      justify-content:center;white-space:nowrap;line-height:1.15}
     table.standings tr.xcpcio-vp-row td.xcpcio-vp-school{position:relative}
     table.standings .xcpcio-vp-school-name{display:block;text-align:center}
     table.standings .xcpcio-vp-school-place{position:absolute;left:8px;top:50%;transform:translateY(-50%)}
