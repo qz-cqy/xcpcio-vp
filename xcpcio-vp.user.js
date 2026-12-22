@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         XCPCIO 本地 VP 榜单
 // @namespace    https://board.xcpcio.com/
-// @version      1.0.0
+// @version      1.1.1
 // @description  在 XCPCIO 榜单中添加只保存在本机的 VP 队伍与逐次提交记录
 // @match        https://board.xcpcio.com/*
 // @run-at       document-idle
@@ -118,14 +118,31 @@
       tr.cells.length >= 5 && /^\d+$/.test(tr.cells[3]?.textContent.trim() || '') &&
       /^\d+$/.test(tr.cells[4]?.textContent.trim() || ''));
   }
-  function createRow(team, result, headers, place) {
+  function schoolOf(row) {
+    const cell = row.cells[1];
+    return cell?.querySelector('[line-clamp-2]')?.textContent.trim() ||
+      cell?.innerText.trim().split('\n').at(-1)?.trim() || '';
+  }
+  function createRow(team, result, headers, place, schoolPlace, sample) {
     const tr = elem('tr', 'xcpcio-vp-row h-10');
     tr.dataset.localVp = team.id;
     tr.title = '本地 VP 模拟成绩；不属于网站官方数据';
     for (const [i, th] of headers.entries()) {
       const td = elem('td', 'stnd');
-      if (i === 0) { td.classList.add('xcpcio-vp-place'); td.textContent = `VP #${place}`; }
-      else if (i === 1) td.textContent = team.school;
+      const reference = sample?.cells[i];
+      if (reference) {
+        const font = getComputedStyle(reference);
+        td.style.fontFamily = font.fontFamily;
+        td.style.fontSize = font.fontSize;
+        td.style.fontWeight = font.fontWeight;
+        td.style.lineHeight = font.lineHeight;
+      }
+      if (i === 0) { td.classList.add('xcpcio-vp-place'); td.textContent = `${place}*`; }
+      else if (i === 1) {
+        td.classList.add('xcpcio-vp-school');
+        if (schoolPlace !== null) td.append(elem('span', 'xcpcio-vp-school-place', `${schoolPlace}*`));
+        td.append(elem('span', 'xcpcio-vp-school-name', team.school));
+      }
       else if (i === 2) {
         td.append(elem('span', '', team.name), elem('span', 'xcpcio-vp-badge', '本地 VP'));
       }
@@ -156,31 +173,50 @@
     const ps = problems(table);
     const rows = existingRows(table);
     const limit = Math.min(contestLength(), visibleTime());
-    const original = rows.map(row => ({ row, solved: Number(row.cells[3].textContent.trim()),
-      penalty: Number(row.cells[4].textContent.trim()) }));
+    const original = rows.map(row => ({ row, school: schoolOf(row),
+      solved: Number(row.cells[3].textContent.trim()), penalty: Number(row.cells[4].textContent.trim()) }));
     // 先建立完整顺序，再比较 DOM；时间回放或网站重绘后也能恢复。
     const entries = teams.map(team => ({ team, result: score(team, limit) }))
       .filter(x => x.team.submissions.every(s => ps.includes(s.problem)) || x.team.submissions.length === 0)
       .sort((a, b) => Number(better(a.result, b.result)) - Number(better(b.result, a.result)));
-    const desired = new Map();
-    for (const entry of entries) {
-      const preceding = original.filter(r => better(r, entry.result)).length +
-        entries.filter(other => other !== entry && better(other.result, entry.result)).length;
-      const next = rows.find(row => !better({ solved: Number(row.cells[3].textContent.trim()),
-        penalty: Number(row.cells[4].textContent.trim()) }, entry.result));
-      desired.set(entry.team.id, { entry, next, place: preceding + 1 });
+    const placed = entries.map(entry => {
+      const at = original.findIndex(r => !better(r, entry.result));
+      return { entry, slot: at < 0 ? original.length : at };
+    }).sort((a, b) => a.slot - b.slot);
+    const desired = new Map(), seenSchools = new Set();
+    let originalCursor = 0;
+    for (const [vpBefore, item] of placed.entries()) {
+      while (originalCursor < item.slot) {
+        const school = original[originalCursor++].school;
+        if (school) seenSchools.add(school);
+      }
+      const schoolPlace = seenSchools.has(item.entry.team.school) ? null : seenSchools.size + 1;
+      desired.set(item.entry.team.id, { ...item, place: item.slot + vpBefore + 1, schoolPlace,
+        next: rows[item.slot] || null });
+      seenSchools.add(item.entry.team.school);
     }
     const old = all('tr[data-local-vp]', tbody);
     const fingerprint = JSON.stringify({ path: path(), limit, headers: ps,
-      rows: original.map(r => [r.solved, r.penalty, r.row.cells[2]?.textContent]),
+      rows: original.map(r => [r.solved, r.penalty, r.school, r.row.cells[2]?.textContent]),
       vp: entries.map(x => [x.team.id, x.team.name, x.team.school, x.result.solved,
         x.result.penalty, [...x.result.cells].map(([p, c]) => [p, c.accepted, c.wrong])]) });
+    const expected = [];
+    originalCursor = 0;
+    for (const item of placed) {
+      while (originalCursor < item.slot) expected.push(rows[originalCursor++]);
+      expected.push(item.entry.team.id);
+    }
+    while (originalCursor < rows.length) expected.push(rows[originalCursor++]);
+    const originalSet = new Set(rows);
+    const actual = all('tbody > tr', table).filter(tr => tr.dataset.localVp || originalSet.has(tr))
+      .map(tr => tr.dataset.localVp || tr);
     if (tbody.dataset.vpFingerprint === fingerprint && old.length === entries.length &&
-        old.every(r => r.parentNode === tbody && desired.has(r.dataset.localVp))) return;
+        actual.length === expected.length && actual.every((item, i) => item === expected[i])) return;
     old.forEach(r => r.remove());
-    for (const { entry, next, place } of desired.values()) {
-      tbody.insertBefore(createRow(entry.team, entry.result, headers, place), next ||
-        rows.at(-1)?.nextSibling || tbody.firstChild);
+    const tail = rows.at(-1)?.nextSibling || tbody.firstChild;
+    for (const { entry, next, place, schoolPlace } of desired.values()) {
+      tbody.insertBefore(createRow(entry.team, entry.result, headers, place, schoolPlace,
+        next || rows.at(-1)), next || tail);
     }
     tbody.dataset.vpFingerprint = fingerprint;
   }
@@ -368,8 +404,11 @@
       border-top:2px solid #3283d0!important;border-bottom:2px solid #3283d0!important;text-align:center}
     table.standings tr.xcpcio-vp-row td.correct{background:#c8ecd9!important}
     table.standings tr.xcpcio-vp-row td.incorrect{background:#ffdddd!important}
+    table.standings tr.xcpcio-vp-row td.xcpcio-vp-school{position:relative}
+    table.standings .xcpcio-vp-school-name{display:block;text-align:center}
+    table.standings .xcpcio-vp-school-place{position:absolute;left:8px;top:50%;transform:translateY(-50%)}
     table.standings .xcpcio-vp-badge{display:inline-block;margin-left:.4em;padding:0 .3em;
-      border-radius:3px;background:#1565c0;color:white;font:12px system-ui,sans-serif}`;
+      border-radius:3px;background:#1565c0;color:white;font-family:inherit;font-size:.8em;font-weight:inherit}`;
   document.head.append(style);
   const schedule = () => {
     if (scheduled) return;
