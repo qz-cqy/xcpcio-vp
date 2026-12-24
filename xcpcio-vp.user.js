@@ -1,17 +1,17 @@
 // ==UserScript==
 // @name         XCPCIO 本地 VP 榜单
 // @namespace    https://board.xcpcio.com/
-// @version      1.2.1
+// @version      1.3.0
 // @description  在 XCPCIO 榜单中添加只保存在本机的 VP 队伍与逐次提交记录
 // @match        https://board.xcpcio.com/*
 // @run-at       document-idle
 // @grant        none
 // @license      MIT
 // ==/UserScript==
- 
+
 (() => {
   'use strict';
- 
+
   const PREFIX = 'xcpcio-vp:v1:';
   const RESULTS = ['AC', 'WA', 'TLE', 'RE', 'MLE', 'OLE', 'PE', 'CE', 'Pending', 'Other'];
   const DEFAULT_PENALTY = new Set(['WA', 'TLE', 'RE', 'MLE', 'OLE', 'Other']);
@@ -26,7 +26,7 @@
     e.textContent = String(value);
     return e;
   };
- 
+
   function seconds(input) {
     const s = String(input).trim();
     if (/^\d+$/.test(s)) return Number(s) * 60;
@@ -61,7 +61,7 @@
   let lastPath = path();
   let scheduled = false;
   let observer;
- 
+
   function save() {
     try { localStorage.setItem(key(), JSON.stringify(teams)); return true; }
     catch (err) { alert(`保存失败：${err.message}`); return false; }
@@ -155,7 +155,44 @@
     }
     return (sum / result.solved).toFixed(2);
   }
-  function createRow(team, result, headers, place, schoolPlace, sample, se) {
+  function originalFirstAC(rows, headers) {
+    const first = new Map();
+    headers.forEach((th, i) => {
+      if (!th.classList.contains('problem-column')) return;
+      const problem = th.firstElementChild?.firstElementChild?.textContent?.trim();
+      if (!problem) return;
+      let minute = Infinity;
+      for (const row of rows) {
+        const value = row.cells[i]?.textContent.replace(/\s+/g, '') || '';
+        const match = /^\+\d+\/(\d+)$/.exec(value);
+        if (match) minute = Math.min(minute, Number(match[1]));
+      }
+      first.set(problem, minute);
+    });
+    return first;
+  }
+  function vpFirstAC(entries, officialFirst) {
+    const earliest = new Map();
+    for (const { result } of entries) {
+      for (const [problem, cell] of result.cells) {
+        if (cell.accepted !== null) {
+          earliest.set(problem, Math.min(earliest.get(problem) ?? Infinity, cell.accepted));
+        }
+      }
+    }
+    const marks = new Map();
+    for (const { team, result } of entries) {
+      const problems = new Set();
+      for (const [problem, cell] of result.cells) {
+        if (cell.accepted === null || cell.accepted !== earliest.get(problem)) continue;
+        // 原榜单只显示分钟。必须比最早 AC 所在分钟更早，才能确定 VP 抢先。
+        if (cell.accepted < (officialFirst.get(problem) ?? Infinity) * 60) problems.add(problem);
+      }
+      marks.set(team.id, problems);
+    }
+    return marks;
+  }
+  function createRow(team, result, headers, place, schoolPlace, sample, se, firstAC) {
     const tr = elem('tr', 'xcpcio-vp-row h-10');
     tr.dataset.localVp = team.id;
     tr.title = '本地 VP 模拟成绩；不属于网站官方数据';
@@ -185,6 +222,7 @@
         const c = result.cells.get(p);
         if (c?.accepted !== null && c?.accepted !== undefined) {
           td.classList.add('correct');
+          if (firstAC.has(p)) td.classList.add('xcpcio-vp-first-solve');
           const lines = elem('div', 'xcpcio-vp-problem');
           lines.append(elem('div', '', '+'), elem('div', '', `${c.wrong + 1}/${Math.floor(c.accepted / 60)}`));
           td.append(lines);
@@ -195,7 +233,7 @@
             elem('div', '', `${c.wrong}/${Math.floor(c.lastWrongTime / 60)}`));
           td.append(lines);
         } else td.classList.add('unattempted');
-        if (c) td.title = c.list.map(s => `${clock(s.time)} ${s.result}${s.penalty && s.result !== 'AC' ? '（计罚）' : ''}`).join('\n');
+        if (c) td.title = `${firstAC.has(p) ? '一血\n' : ''}${c.list.map(s => `${clock(s.time)} ${s.result}${s.penalty && s.result !== 'AC' ? '（计罚）' : ''}`).join('\n')}`;
       } else if (th.classList.contains('dirt-column')) td.textContent = result.dirt;
       else if (th.classList.contains('se-column')) td.textContent = se;
       else td.textContent = '—';
@@ -219,6 +257,8 @@
     const entries = teams.map(team => ({ team, result: score(team, limit) }))
       .filter(x => x.team.submissions.every(s => ps.includes(s.problem)) || x.team.submissions.length === 0)
       .sort((a, b) => Number(better(a.result, b.result)) - Number(better(b.result, a.result)));
+    const officialFirst = originalFirstAC(rows, headers);
+    const firstAC = vpFirstAC(entries, officialFirst);
     const placed = entries.map(entry => {
       const at = original.findIndex(r => !better(r, entry.result));
       return { entry, slot: at < 0 ? original.length : at };
@@ -238,7 +278,7 @@
     const old = all('tr[data-local-vp]', tbody);
     const fingerprint = JSON.stringify({ path: path(), limit, headers: ps,
       rows: original.map(r => [r.solved, r.penalty, r.school, r.row.cells[2]?.textContent]),
-      hardness: [...hardness],
+      hardness: [...hardness], officialFirst: [...officialFirst],
       vp: entries.map(x => [x.team.id, x.team.name, x.team.school, x.result.solved,
         x.result.penalty, [...x.result.cells].map(([p, c]) => [p, c.accepted, c.wrong, c.lastWrongTime])]) });
     const expected = [];
@@ -257,11 +297,11 @@
     const tail = rows.at(-1)?.nextSibling || tbody.firstChild;
     for (const { entry, next, place, schoolPlace } of desired.values()) {
       tbody.insertBefore(createRow(entry.team, entry.result, headers, place, schoolPlace,
-        next || rows.at(-1), teamSE(entry.result, hardness)), next || tail);
+        next || rows.at(-1), teamSE(entry.result, hardness), firstAC.get(entry.team.id)), next || tail);
     }
     tbody.dataset.vpFingerprint = fingerprint;
   }
- 
+
   const host = elem('div');
   host.id = 'xcpcio-vp-ui';
   document.documentElement.append(host);
@@ -280,7 +320,7 @@
       .grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}
       label{display:flex;flex-direction:column;gap:3px;font-size:12px;font-weight:600}
       input,select{min-width:0;width:100%;padding:6px;border:1px solid #b8c3d0;border-radius:5px;background:white;color:#17212e}
-      button{padding:6px 9px;border:1px solid #b8c3d0;border-radius:6px;background:#f5f8fa;color:#17212e}
+      button{padding:6px 9px;border:1px solid #b8c3d0;border-radius:6px;background:#f5f8fa;color:#17212e;cursor:pointer}
       button.primary{background:#1565c0;color:white;border-color:#1565c0}
       button.danger{color:#a11}button:disabled{opacity:.5;cursor:default}
       .help{font-size:12px;color:#536271;margin:8px 0}#message{color:#a11;min-height:18px;font-size:12px}
@@ -438,12 +478,13 @@
       selected = teams[0]?.id || ''; resetSubmission(); refreshPanel(); renderBoard(); message('导入成功。');
     } catch { message('JSON 文件读取失败。'); }
   };
- 
+
   const style = elem('style');
   style.textContent = `
     table.standings tr.xcpcio-vp-row td{background:#e7f2ff!important;color:#13355d!important;
       border-top:2px solid #3283d0!important;border-bottom:2px solid #3283d0!important;text-align:center}
     table.standings tr.xcpcio-vp-row td.correct{background:#c8ecd9!important}
+    table.standings tr.xcpcio-vp-row td.xcpcio-vp-first-solve{background:#177a46!important;color:white!important}
     table.standings tr.xcpcio-vp-row td.incorrect{background:#ffdddd!important}
     table.standings .xcpcio-vp-problem{display:flex;flex-direction:column;align-items:center;
       justify-content:center;white-space:nowrap;line-height:1.15}
